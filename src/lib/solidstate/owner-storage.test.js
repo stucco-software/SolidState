@@ -204,3 +204,50 @@ describe('a store from before 0.6', () => {
     }
   })
 })
+
+describe('moving a store to another pod', () => {
+  for (const [mode, sync] of MODES) {
+    it(`projects every node into the new pod, without preconditions or outside-change prompts (${mode})`, async () => {
+      const { ruth, session } = twoPods()
+      const graph = `site-${crypto.randomUUID()}`
+      const remote = sync()
+      const before = open(session, { graph, sync: remote })
+      await before.ready
+      await before.post({ '@id': 'n1', title: 'One' })
+      await before.post({ '@id': 'n2', title: 'Two' })
+      await before.idle()
+      await before.close()
+      const to = `${ruth.storage}thoughtloom-data/hello/`
+      // An earlier, interrupted move left a different copy of n2.
+      await ruth.fetch(nodeUrl(to, 'n2'), { method: 'PUT', body: 'an earlier copy' })
+      const after = open(session, { graph, sync: remote, storage: ruth.storage })
+      const outside = []
+      after.on('outside-change', (e) => outside.push(e))
+      expect(await after.ready).toEqual({ ok: true, containerUrl: to })
+      await after.idle()
+      expect(ruth.files.get(nodeUrl(to, 'n1')).body).toContain('"One"')
+      expect(ruth.files.get(nodeUrl(to, 'n2')).body).toContain('"Two"')
+      expect(ruth.requests('PUT', 'n2').at(-1).headers['if-match']).toBeUndefined()
+      expect((await after.get('n1'))?.title).toBe('One')
+      expect(outside).toEqual([])
+      await after.close()
+    })
+
+    it(`a store that stays put writes nothing again when it restarts (${mode})`, async () => {
+      const { ruth, session } = twoPods()
+      const graph = `site-${crypto.randomUUID()}`
+      const remote = sync()
+      const first = open(session, { graph, sync: remote, storage: ruth.storage })
+      await first.ready
+      await first.post({ '@id': 'n1', title: 'One' })
+      await first.idle()
+      await first.close()
+      const puts = ruth.requests('PUT').length
+      const again = open(session, { graph, sync: remote, storage: ruth.storage })
+      await again.ready
+      await again.idle()
+      expect(ruth.requests('PUT')).toHaveLength(puts)
+      await again.close()
+    })
+  }
+})
