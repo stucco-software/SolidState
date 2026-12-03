@@ -614,3 +614,189 @@ describe('store lifecycle with a sync server', () => {
     await a.dispose()
   })
 })
+
+describe('two devices projecting into two pods, as during a transfer', () => {
+  // nk's laptop still projects into nk's pod; nk's desktop has been
+  // re-pointed to Ruth's. Both replicate through one server.
+  const overlap = () => {
+    const { nk, ruth, session } = twoPods()
+    const server = memoryDb()
+    const site = `s-${crypto.randomUUID()}`
+    const container = `thoughtloom-data/${site}/`
+    const graph = (name) => `${site}-${name}`
+    const outside = []
+    const conflicted = []
+    const device = (name, storage, extra = {}) => {
+      const store = SolidState({
+        graph: graph(name), session, context: ctx, container, storage,
+        pouch: { adapter: 'memory' }, sync: { remote: server }, ...extra,
+      })
+      store.on('outside-change', (e) => outside.push(e))
+      store.on('conflicted', (e) => conflicted.push(e))
+      return store
+    }
+    // Push (or pull) everything now, as live replication soon would, through
+    // a second handle on the device's database. Never close these handles:
+    // memory databases share one connection per name, so that would close
+    // the device's own.
+    const flush = (name, to = server) => new PouchDB(graph(name), { adapter: 'memory' }).replicate.to(to)
+    const pull = (name) => new PouchDB(graph(name), { adapter: 'memory' }).replicate.from(server)
+    return {
+      nk, ruth, server, device, flush, pull, outside, conflicted,
+      old: `${nk.storage}${container}`, next: `${ruth.storage}${container}`,
+    }
+  }
+
+  it('keeps both pods right while the devices overlap, and the new pod right once both have moved', async () => {
+    const { nk, ruth, device, flush, pull, outside, old, next } = overlap()
+    const laptop = device('laptop', nk.storage)
+    await laptop.ready
+    for (const id of ['n1', 'n2', 'n3', 'n4']) await laptop.post({ '@id': id, title: id })
+    await laptop.idle()
+    await flush('laptop')
+
+    const desktop = device('desktop', ruth.storage)
+    await desktop.ready
+    await desktop.idle()
+    for (const id of ['n1', 'n2', 'n3', 'n4']) expect(ruth.files.has(nodeUrl(next, id))).toBe(true)
+    // The laptop has the desktop's records, which name Ruth's pod, so its own
+    // writes go through the "record for another container" path.
+    await flush('desktop')
+    await pull('laptop')
+
+    await laptop.put('n1', { title: 'laptop edit' })
+    await laptop.delete('n3')
+    await desktop.put('n2', { title: 'desktop edit' })
+    await desktop.delete('n4')
+    const right = (pod, container) => {
+      expect(pod.files.get(nodeUrl(container, 'n1'))?.body).toContain('"laptop edit"')
+      expect(pod.files.get(nodeUrl(container, 'n2'))?.body).toContain('"desktop edit"')
+      expect(pod.files.has(nodeUrl(container, 'n3'))).toBe(false)
+      expect(pod.files.has(nodeUrl(container, 'n4'))).toBe(false)
+    }
+    await vi.waitFor(async () => {
+      await laptop.idle()
+      await desktop.idle()
+      right(nk, old)
+      right(ruth, next)
+    }, { timeout: 5000 })
+
+    // The laptop is re-pointed too: same local database, Ruth's pod.
+    await laptop.close()
+    const moved = device('laptop', ruth.storage)
+    expect((await moved.ready).ok).toBe(true)
+    await moved.idle()
+    right(ruth, next)
+    // close() waits for any look again at suspected outside changes.
+    await moved.close()
+    await desktop.close()
+    expect(outside).toEqual([])
+  }, 15_000)
+
+  it('a deletion in the old pod reaches the new one when it arrives before the projector watches', async () => {
+    const { nk, ruth, device, flush, pull, outside, old, next } = overlap()
+    const laptop = device('laptop', nk.storage)
+    await laptop.ready
+    for (const id of ['n1', 'n2']) await laptop.post({ '@id': id, title: id })
+    await laptop.idle()
+    await flush('laptop')
+    const desktop = device('desktop', ruth.storage)
+    await desktop.ready
+    await desktop.idle()
+    await flush('desktop')
+    await desktop.close()
+    // The laptop has the desktop's records, which name Ruth's pod.
+    await pull('laptop')
+
+    // With the desktop away, the laptop deletes n2 from nk's pod.
+    await laptop.delete('n2')
+    await laptop.idle()
+    expect(nk.files.has(nodeUrl(old, 'n2'))).toBe(false)
+    await flush('laptop')
+
+    // The deletion comes in with the desktop's catch-up, before its projector
+    // starts watching for changes.
+    const back = device('desktop', ruth.storage)
+    expect((await back.ready).ok).toBe(true)
+    await back.idle()
+    expect(ruth.files.has(nodeUrl(next, 'n2'))).toBe(false)
+    expect(ruth.files.has(nodeUrl(next, 'n1'))).toBe(true)
+    expect(outside).toEqual([])
+    await laptop.close()
+    await back.close()
+  }, 15_000)
+
+  // The desktop's first DELETE fails (a 503), so it retries after the
+  // record dropped in nk's pod has arrived: only that tombstone says Ruth's
+  // copy is left over.
+  it('a device on the new pod deletes its copy after the record was dropped in the old pod', async () => {
+    const { nk, ruth, device, flush, pull, outside, old, next } = overlap()
+    // The laptop is still on the old database; the desktop is on the new one
+    // (`server`). Changes cross only when the test copies them.
+    const laptop = device('laptop', nk.storage, { sync: { remote: memoryDb() } })
+    await laptop.ready
+    for (const id of ['n1', 'n2']) await laptop.post({ '@id': id, title: id })
+    await laptop.idle()
+    await flush('laptop')
+    const desktop = device('desktop', ruth.storage)
+    await desktop.ready
+    await desktop.idle()
+    await flush('desktop')
+    // The laptop has the desktop's records, which name Ruth's pod.
+    await pull('laptop')
+
+    await laptop.delete('n2')
+    await laptop.idle()
+    expect(nk.files.has(nodeUrl(old, 'n2'))).toBe(false)
+    ruth.failNext('DELETE', 503, 1, 'n2')
+    await flush('laptop')
+    await vi.waitFor(() => expect(ruth.requests('DELETE', 'n2')).toHaveLength(1))
+    expect(ruth.files.has(nodeUrl(next, 'n2'))).toBe(true)
+    await vi.waitFor(() => expect(ruth.files.has(nodeUrl(next, 'n2'))).toBe(false), { timeout: 5000 })
+    expect(ruth.files.has(nodeUrl(next, 'n1'))).toBe(true)
+    expect(outside).toEqual([])
+    await laptop.close()
+    await desktop.close()
+  }, 15_000)
+
+  // S4's flow: tl-sync freezes the old database and replicates it into a new
+  // one under Ruth's name. Each device then re-opens its store on the new
+  // database and Ruth's pod, and pushes what it hadn't synced.
+  it('moves devices onto a copy of the database with no false conflicts', async () => {
+    const { nk, ruth, server, device, flush, outside, conflicted, next } = overlap()
+    const laptop = device('laptop', nk.storage)
+    await laptop.ready
+    for (const id of ['n1', 'n2', 'n3']) await laptop.post({ '@id': id, title: id })
+    await laptop.idle()
+    await flush('laptop')
+    // Frozen: the laptop's edit stays on the laptop.
+    await laptop.dispose()
+    await laptop.put('n1', { title: 'unsynced edit' })
+    await laptop.close()
+
+    const moved = memoryDb()
+    await server.replicate.to(moved)
+    const desktop = device('desktop', ruth.storage, { sync: { remote: moved } })
+    expect((await desktop.ready).ok).toBe(true)
+    await desktop.put('n2', { title: 'desktop edit' })
+    const laptopAgain = device('laptop', ruth.storage, { sync: { remote: moved } })
+    expect((await laptopAgain.ready).ok).toBe(true)
+
+    await vi.waitFor(async () => {
+      expect((await desktop.get('n1'))?.title).toBe('unsynced edit')
+      expect((await laptopAgain.get('n2'))?.title).toBe('desktop edit')
+      await desktop.idle()
+      await laptopAgain.idle()
+      expect(ruth.files.get(nodeUrl(next, 'n1'))?.body).toContain('"unsynced edit"')
+      expect(ruth.files.get(nodeUrl(next, 'n2'))?.body).toContain('"desktop edit"')
+      expect(ruth.files.get(nodeUrl(next, 'n3'))?.body).toContain('"n3"')
+    }, { timeout: 5000 })
+    for (const store of [desktop, laptopAgain]) {
+      for (const id of ['n1', 'n2', 'n3']) expect(await store.conflicts(id)).toBeNull()
+    }
+    await desktop.close()
+    await laptopAgain.close()
+    expect(conflicted).toEqual([])
+    expect(outside).toEqual([])
+  }, 15_000)
+})
