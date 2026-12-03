@@ -1,4 +1,4 @@
-export function createPuller({ db, pod, containerUrl, context, emit, enqueue, gate }: {
+export function createPuller({ db, pod, containerUrl, context, emit, enqueue, gate, untargeted, }: {
     db: any;
     pod: any;
     containerUrl: any;
@@ -8,6 +8,7 @@ export function createPuller({ db, pod, containerUrl, context, emit, enqueue, ga
     gate?: {
         pausedUntil: number;
     };
+    untargeted?: any;
 }): {
     pull: ({ budget }?: {
         budget?: number;

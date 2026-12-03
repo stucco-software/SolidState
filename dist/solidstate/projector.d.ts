@@ -1,4 +1,4 @@
-export function createProjector({ db, pod, containerUrl, context, emit, retryBaseMs, podOnly, pullNode, gate, }: {
+export function createProjector({ db, pod, containerUrl, context, emit, retryBaseMs, podOnly, pullNode, gate, untargeted, waitForReplication, }: {
     db: any;
     pod: any;
     containerUrl: any;
@@ -10,8 +10,10 @@ export function createProjector({ db, pod, containerUrl, context, emit, retryBas
     gate?: {
         pausedUntil: number;
     };
+    untargeted?: any;
+    waitForReplication?: boolean;
 }): {
-    projectDoc: (doc: any) => Promise<"deleted" | "skipped" | "conflicted" | "unchanged" | "pulled" | "outside-change" | "behind" | "requeued" | "projected">;
+    projectDoc: (doc: any) => Promise<"deleted" | "skipped" | "held" | "conflicted" | "unchanged" | "pulled" | "outside-change" | "behind" | "requeued" | "projected">;
     projectAll: () => Promise<void>;
     start: () => Promise<void>;
     stop: () => void;
@@ -19,4 +21,8 @@ export function createProjector({ db, pod, containerUrl, context, emit, retryBas
     enqueue: (id: any) => Promise<void>;
     pendingRetries: () => number;
     run: (fn: any) => Promise<void>;
+    hold: (ids: any) => void;
+    release: (ids: any) => void;
+    caughtUp: () => void;
+    defer: (ids: any) => void;
 };

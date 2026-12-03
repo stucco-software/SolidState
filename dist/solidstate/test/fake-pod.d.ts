@@ -24,4 +24,5 @@ export function createFakePod({ origin, advertiseStorage, etagOnWrite, autoCreat
     remove: (url: any) => void;
     failNext: (method: any, status: any, times: number, match: any, headers?: {}) => number;
     before: (method: any, match: any, fn: any) => number;
+    forbid: (url: any, status?: number) => Map<any, any>;
 };

@@ -15,7 +15,7 @@ import { createPuller } from './pull.js'
 import { untargetedContainer } from './projections.js'
 import { conflicts, resolve, hasConflicts } from './conflicts.js'
 
-export const VERSION = '0.5.0'
+export const VERSION = '0.6.0'
 
 // config:
 //   graph      PouchDB name; also the 0.2 resource path (relative to the WebID origin)

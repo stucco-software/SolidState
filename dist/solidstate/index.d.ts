@@ -1,4 +1,4 @@
-export const VERSION: "0.5.0";
+export const VERSION: "0.6.0";
 export default SolidState;
 declare function SolidState(config: any): {
     version: string;
