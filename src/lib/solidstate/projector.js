@@ -25,6 +25,16 @@ const MAX_DELAY = 5 * 60 * 1000
 // only 5xx/429 retryable). P3 handles session refresh and calls projectAll()
 // afterwards.
 //
+// With a sync server (`waitForReplication`), a write or delete without
+// preconditions can't be trusted to a device that may be behind: one that
+// has neither another device's newer revision nor its record would write its
+// older revision over the newer one (or delete a copy that's live
+// elsewhere), and both devices would then agree the pod is current. So until
+// replication has caught up (`caughtUp()`, called the first time live
+// replication goes idle), nodes whose record is for another container, and
+// leftover copies a device elsewhere dropped, are held. Then they're
+// projected with the doc and record as they are by then.
+//
 // Without a sync server (`podOnly`), other devices share the pod directly, so
 // the projector records each write's `base` (for later merges), and a 412 or
 // a write overtaken by another before it could be read back goes to
@@ -34,6 +44,7 @@ const MAX_DELAY = 5 * 60 * 1000
 export const createProjector = ({
   db, pod, containerUrl, context, emit = () => {}, retryBaseMs = 1000,
   podOnly = false, pullNode = async () => {}, gate = { pausedUntil: 0 }, untargeted = containerUrl,
+  waitForReplication = false,
 }) => {
   // A throwing listener must not break the projection chain.
   const safeEmit = (name, detail) => {
@@ -49,6 +60,15 @@ export const createProjector = ({
   // Nodes the import suspected of outside changes: not written until they've
   // been looked at again (see recheckOutside), then released.
   const held = new Set()
+  // Nodes not to be written without preconditions until replication has
+  // caught up, then projected again.
+  let caught = !waitForReplication
+  const waiting = new Set()
+  const notYet = (id) => {
+    if (caught) return false
+    waiting.add(id)
+    return true
+  }
 
   const current = async (id) => {
     try {
@@ -91,12 +111,14 @@ export const createProjector = ({
         // A device projecting into another container deleted its copy and
         // dropped the record; the copy here is left over.
         if (!(await droppedElsewhere(db, id, containerUrl, untargeted))) return 'unchanged'
+        if (notYet(id)) return 'held'
         await pod.remove(url)
         safeEmit('projected', { id, deleted: true })
         return 'deleted'
       }
       // With a record from elsewhere there's no ETag of ours, so this is
       // unconditional. A 404 is success.
+      if (elsewhere && notYet(id)) return 'held'
       const result = await pod.remove(url, { etag: projection?.etag })
       if (result.conflict) {
         if (podOnly) {
@@ -117,6 +139,8 @@ export const createProjector = ({
     // the record names: waiting for the newer doc never rolls this container
     // back either.
     if (await behind(db, id, record, doc._rev)) return 'behind'
+    // Not behind on the record we have: replication may yet bring a newer one.
+    if (elsewhere && notYet(id)) return 'held'
 
     if (projection?.rev === doc._rev) return 'unchanged'
     const body = await nodeToNQuads(doc, context)
@@ -281,5 +305,19 @@ export const createProjector = ({
     }
   }
 
-  return { projectDoc, projectAll, start, stop, idle, enqueue, pendingRetries, run, hold, release }
+  // Replication has caught up: project what waited for it.
+  const caughtUp = () => {
+    caught = true
+    for (const id of waiting) enqueue(id)
+    waiting.clear()
+  }
+
+  // Leftover copies found before the projector started (the import): held
+  // like the projector's own until replication has caught up.
+  const defer = (ids) => {
+    if (caught) for (const id of ids) enqueue(id)
+    else for (const id of ids) waiting.add(id)
+  }
+
+  return { projectDoc, projectAll, start, stop, idle, enqueue, pendingRetries, run, hold, release, caughtUp, defer }
 }

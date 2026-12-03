@@ -101,8 +101,10 @@ const SolidState = (config) => {
     // other's edits from it (pull.js).
     const podOnly = !config.sync
     const gate = { pausedUntil: 0 }
+    // With a sync server, nodes the projector would write or delete without
+    // preconditions wait until replication has caught up (projector.js).
     projector = createProjector({
-      db, pod, containerUrl, context, emit, podOnly, gate, untargeted,
+      db, pod, containerUrl, context, emit, podOnly, gate, untargeted, waitForReplication: !podOnly,
       pullNode: (id) => puller.pullNode(id),
     })
     if (podOnly) {
@@ -127,6 +129,9 @@ const SolidState = (config) => {
     // projector holds those nodes until they're looked at again, once
     // replication has caught up.
     const suspects = []
+    // Leftover copies to delete, found by the import: held like the
+    // projector's own until replication has caught up.
+    const leftovers = []
     // If the server didn't answer, skip the import and the migration until a
     // start that reaches it. Both give every node they add a revision of its
     // own, which would collide with the server's copy once replication
@@ -142,11 +147,16 @@ const SolidState = (config) => {
         const pulled = await puller.pull()
         if (pulled.error) throw pulled.error
       } else {
-        await importContainer({ db, pod, containerUrl, context, emit, untargeted, outside: (id) => suspects.push(id) })
+        await importContainer({
+          db, pod, containerUrl, context, emit, untargeted,
+          outside: (id) => suspects.push(id),
+          leftover: (id) => leftovers.push(id),
+        })
       }
       if (disposed) return { ok: false, disposed: true }
     }
     projector.hold(suspects)
+    projector.defer(leftovers)
     if (caughtUp && config.legacy) {
       // A failed migration must not switch pod sync off; it retries next start.
       try {
@@ -168,10 +178,13 @@ const SolidState = (config) => {
       return { ok: false, disposed: true }
     }
     started = true
-    if (suspects.length) {
-      // Set before replication starts, so its first idle isn't missed.
+    if (config.sync) {
+      // Set before replication starts, so its first idle isn't missed. Also
+      // after a catch-up that failed: until then this device may be behind.
       afterIdle = () => {
         if (disposed) return
+        projector.caughtUp()
+        if (!suspects.length) return
         rechecking = recheckOutside({ db, pod, containerUrl, context, ids: suspects, emit, untargeted })
           .then(() => projector.release(suspects))
       }

@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import PouchDB from 'pouchdb'
 import SolidState, { threeWayMerge } from '../index.js'
 import { createFakePod } from './test/fake-pod.js'
-import { memoryDb } from './test/helpers.js'
+import { memoryDb, twoPods } from './test/helpers.js'
 import { nodeUrl } from './layout.js'
 import { nodeToNQuads } from './rdf.js'
 import { readProjection } from './projections.js'
@@ -407,6 +407,106 @@ describe('outside changes at start-up', () => {
     await vi.waitFor(() => expect(outside).toEqual([{ id: 'n1', url: nodeUrl(containerUrl, 'n1') }]))
     await again.close()
   })
+})
+
+// A site transfer: each device re-points its store from nk's pod to Ruth's,
+// one device at a time, through one sync server. A record for the old pod
+// lets a device write the new one without preconditions, so a device that
+// hasn't caught up must not: it would put an older revision there (or delete
+// a newer one), and nothing would heal it.
+describe('devices moving to another pod', () => {
+  const moving = () => {
+    const { nk, ruth, session } = twoPods()
+    const server = memoryDb()
+    const site = `s-${crypto.randomUUID()}`
+    const container = `thoughtloom-data/${site}/`
+    const open = (name, extra = {}) =>
+      SolidState({
+        graph: `${site}-${name}`, session, context: ctx, container, pouch: { adapter: 'memory' }, sync: { remote: server }, ...extra,
+      })
+    const to = `${ruth.storage}${container}`
+    return { nk, ruth, server, open, url: nodeUrl(to, 'n1') }
+  }
+
+  // Both devices have n1 and its record for nk's pod. b closes; a moves to
+  // Ruth's pod and edits n1 there. Returns a, still open, and b's graph.
+  const aMovesAndEdits = async (t) => {
+    const a = t.open('a')
+    const b = t.open('b')
+    await Promise.all([a.ready, b.ready])
+    await a.post({ '@id': 'n1', title: 'First' })
+    await a.idle()
+    const bDb = new PouchDB(b.config.graph, { adapter: 'memory' })
+    const first = (await new PouchDB(a.config.graph, { adapter: 'memory' }).get('n1'))._rev
+    await vi.waitFor(async () => {
+      expect((await bDb.get('n1').catch(() => null))?._rev).toBe(first)
+      expect((await readProjection(bDb, 'n1'))?.rev).toBe(first)
+    })
+    await b.close()
+    await a.close()
+    const moved = t.open('a', { storage: t.ruth.storage })
+    const outside = []
+    moved.on('outside-change', (e) => outside.push(e))
+    expect((await moved.ready).ok).toBe(true)
+    await vi.waitFor(() => expect(t.ruth.files.get(t.url)?.body).toContain('"First"'))
+    await moved.put('n1', { title: 'Second' })
+    await vi.waitFor(() => expect(t.ruth.files.get(t.url)?.body).toContain('"Second"'))
+    const rev = (await new PouchDB(moved.config.graph, { adapter: 'memory' }).get('n1'))._rev
+    await vi.waitFor(async () => expect((await readProjection(t.server, 'n1'))?.rev).toBe(rev))
+    // Never closed: memory databases share one connection per name.
+    return { a: moved, outside, bDb: new PouchDB(b.config.graph, { adapter: 'memory' }) }
+  }
+
+  // b moves while the server refuses it, then catches up.
+  const bMovesOffline = async (t) => {
+    const link = flaky(t.server)
+    const b = t.open('b', { storage: t.ruth.storage, sync: { remote: link.remote } })
+    const outside = []
+    b.on('outside-change', (e) => outside.push(e))
+    expect((await b.ready).ok).toBe(true)
+    await b.idle()
+    return { b, link, outside }
+  }
+
+  it('a device behind on the node and its record does not put an older revision into the new pod', async () => {
+    const t = moving()
+    const { a, outside } = await aMovesAndEdits(t)
+    const { b, link, outside: outsideB } = await bMovesOffline(t)
+    expect(t.ruth.files.get(t.url).body).toContain('"Second"')
+    link.down = false
+    await vi.waitFor(async () => expect((await b.get('n1'))?.title).toBe('Second'), { timeout: 10_000 })
+    await b.idle()
+    expect(t.ruth.files.get(t.url).body).toContain('"Second"')
+    // a's next edit finds the pod as a left it.
+    await a.put('n1', { title: 'Third' })
+    await a.idle()
+    expect(t.ruth.files.get(t.url).body).toContain('"Third"')
+    await vi.waitFor(async () => expect((await b.get('n1'))?.title).toBe('Third'))
+    await b.close()
+    await a.close()
+    expect(outside).toEqual([])
+    expect(outsideB).toEqual([])
+  }, 15_000)
+
+  it('a device that deleted a node it is behind on does not delete the newer copy from the new pod', async () => {
+    const t = moving()
+    const { a, outside, bDb } = await aMovesAndEdits(t)
+    // b deleted n1 while it was away; a's edit, which b hasn't seen, wins.
+    await bDb.remove(await bDb.get('n1'))
+    const { b, link, outside: outsideB } = await bMovesOffline(t)
+    expect(t.ruth.files.get(t.url)?.body).toContain('"Second"')
+    link.down = false
+    await vi.waitFor(async () => expect((await b.get('n1'))?.title).toBe('Second'), { timeout: 10_000 })
+    await b.idle()
+    expect(t.ruth.files.get(t.url)?.body).toContain('"Second"')
+    await a.put('n1', { title: 'Third' })
+    await a.idle()
+    expect(t.ruth.files.get(t.url).body).toContain('"Third"')
+    await b.close()
+    await a.close()
+    expect(outside).toEqual([])
+    expect(outsideB).toEqual([])
+  }, 15_000)
 })
 
 describe('store lifecycle with a sync server', () => {

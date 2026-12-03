@@ -32,7 +32,9 @@ const adoptIfSame = async ({ db, pod, containerUrl, context, id, url, local, rec
 // - A copy of a node that was deleted, whose record was dropped in another
 //   container, is left over and deleted. The projector does the same for
 //   deletions that arrive live; this catches those that came in with the
-//   catch-up from the sync server, before the projector was watching.
+//   catch-up from the sync server, before the projector was watching. Given
+//   `leftover`, it's handed the node instead, to delete once replication has
+//   caught up (the projector holds such deletes until then).
 // - A record with no ETag (two devices projected the same revision, see
 //   readProjection) can't tell an outside change from this device's own
 //   write: its copy is adopted if it matches, never reported. The next write
@@ -49,7 +51,9 @@ const adoptIfSame = async ({ db, pod, containerUrl, context, id, url, local, rec
 // - One bad resource doesn't stop the import: it is reported as a sync-error
 //   (stage 'import') and the rest carry on.
 // Run it while the projector is stopped.
-export const importContainer = async ({ db, pod, containerUrl, context, emit = () => {}, outside, untargeted = containerUrl }) => {
+export const importContainer = async ({
+  db, pod, containerUrl, context, emit = () => {}, outside, untargeted = containerUrl, leftover = (id, url) => pod.remove(url),
+}) => {
   // A throwing listener must not break the import.
   const safeEmit = (name, detail) => {
     try {
@@ -98,7 +102,7 @@ export const importContainer = async ({ db, pod, containerUrl, context, emit = (
         continue
       }
       if (state === 'deleted') {
-        if (await droppedElsewhere(db, id, containerUrl, untargeted)) await pod.remove(url)
+        if (await droppedElsewhere(db, id, containerUrl, untargeted)) await leftover(id, url)
         continue
       }
       if (record) continue
