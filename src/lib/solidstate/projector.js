@@ -31,7 +31,7 @@ const MAX_DELAY = 5 * 60 * 1000
 // older revision over the newer one (or delete a copy that's live
 // elsewhere), and both devices would then agree the pod is current. So until
 // replication has caught up (`caughtUp()`, called the first time live
-// replication goes idle), nodes whose record is for another container, and
+// replication's pull has nothing left to bring), nodes whose record is for another container, and
 // leftover copies a device elsewhere dropped, are held. Then they're
 // projected with the doc and record as they are by then.
 //
@@ -312,6 +312,10 @@ export const createProjector = ({
     waiting.clear()
   }
 
+  // How many nodes are held, for a re-check or until replication has caught
+  // up.
+  const heldCount = () => held.size + waiting.size
+
   // Leftover copies found before the projector started (the import): held
   // like the projector's own until replication has caught up.
   const defer = (ids) => {
@@ -319,5 +323,5 @@ export const createProjector = ({
     else for (const id of ids) waiting.add(id)
   }
 
-  return { projectDoc, projectAll, start, stop, idle, enqueue, pendingRetries, run, hold, release, caughtUp, defer }
+  return { projectDoc, projectAll, start, stop, idle, enqueue, pendingRetries, run, hold, release, caughtUp, defer, heldCount }
 }

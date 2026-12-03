@@ -38,10 +38,11 @@ const withTimeout = (replication, ms) =>
 // one go, far faster than importing the pod resource by resource. start()
 // then keeps both directions live; PouchDB retries on its own while offline.
 // Problems are reported as events, never thrown.
-// `onIdle` is called each time live replication has nothing left to
-// transfer. It's a direct hook, not an event: a store listener that throws
-// can't stop it.
-export const createReplication = ({ db, remote, emit, catchUpTimeoutMs = 30_000, onIdle = () => {} }) => {
+// `onPulled` is called the first time each start()'s pull has nothing left
+// to bring, whether or not pushes are getting through: from then on this
+// device has everything the server had. It's a direct hook, not an event: a
+// store listener that throws can't stop it.
+export const createReplication = ({ db, remote, emit, catchUpTimeoutMs = 30_000, onPulled = () => {} }) => {
   let live = null
   const pulling = new Set()
 
@@ -68,17 +69,23 @@ export const createReplication = ({ db, remote, emit, catchUpTimeoutMs = 30_000,
     // that finds nothing to transfer there's no 'active', only a clean pause.
     // (Registered before the combined listener, so they run first.)
     const down = { push: false, pull: false }
+    // PouchDB starts both directions out as paused, so the combined feed
+    // pauses as soon as the push has nothing to send, before the pull has
+    // brought anything. Not idle until the pull has paused cleanly once.
+    let pulled = false
     live.push.on('paused', (error) => {
       down.push = Boolean(error)
     })
     live.pull.on('paused', (error) => {
       down.pull = Boolean(error)
+      if (error || pulled) return
+      pulled = true
+      onPulled()
     })
     live.on('active', () => emit('replication', { state: 'active' }))
     live.on('paused', () => {
-      const state = down.push || down.pull ? 'offline' : 'idle'
-      emit('replication', { state })
-      if (state === 'idle') onIdle()
+      if (down.push || down.pull) emit('replication', { state: 'offline' })
+      else if (pulled) emit('replication', { state: 'idle' })
     })
     // 'denied' passes { direction, doc }, not an Error.
     live.on('denied', (detail) => emit('sync-error', { stage: 'replication', error: new Error(`denied: ${detail?.doc?.id ?? 'a doc'}`) }))

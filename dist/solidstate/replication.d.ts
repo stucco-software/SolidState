@@ -1,10 +1,10 @@
 export function remoteFor(sync: any): any;
-export function createReplication({ db, remote, emit, catchUpTimeoutMs, onIdle }: {
+export function createReplication({ db, remote, emit, catchUpTimeoutMs, onPulled }: {
     db: any;
     remote: any;
     emit: any;
     catchUpTimeoutMs?: number;
-    onIdle?: () => void;
+    onPulled?: () => void;
 }): {
     catchUp: () => Promise<boolean>;
     start: () => void;

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import SolidState from './index.js'
 import PouchDB from 'pouchdb'
 import { twoPods, memoryDb } from './test/helpers.js'
@@ -224,9 +224,12 @@ describe('moving a store to another pod', () => {
       const outside = []
       after.on('outside-change', (e) => outside.push(e))
       expect(await after.ready).toEqual({ ok: true, containerUrl: to })
-      await after.idle()
-      expect(ruth.files.get(nodeUrl(to, 'n1')).body).toContain('"One"')
-      expect(ruth.files.get(nodeUrl(to, 'n2')).body).toContain('"Two"')
+      // idle() doesn't wait for nodes held until replication has caught up.
+      await vi.waitFor(async () => expect(await after.idle()).toEqual({ held: 0 }))
+      await vi.waitFor(() => {
+        expect(ruth.files.get(nodeUrl(to, 'n1'))?.body).toContain('"One"')
+        expect(ruth.files.get(nodeUrl(to, 'n2'))?.body).toContain('"Two"')
+      })
       expect(ruth.requests('PUT', 'n2').at(-1).headers['if-match']).toBeUndefined()
       expect((await after.get('n1'))?.title).toBe('One')
       expect(outside).toEqual([])

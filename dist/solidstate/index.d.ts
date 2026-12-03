@@ -21,7 +21,9 @@ declare function SolidState(config: any): {
     on: (name: any, listener: any) => () => any;
     changes: (options?: {}) => any;
     info: () => any;
-    idle: () => Promise<void>;
+    idle: () => Promise<{
+        held: any;
+    }>;
     dispose: () => Promise<void>;
     close: () => Promise<void>;
     conflicts: (id: any) => Promise<{

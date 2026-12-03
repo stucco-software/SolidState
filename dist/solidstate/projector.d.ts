@@ -25,4 +25,5 @@ export function createProjector({ db, pod, containerUrl, context, emit, retryBas
     release: (ids: any) => void;
     caughtUp: () => void;
     defer: (ids: any) => void;
+    heldCount: () => number;
 };

@@ -49,7 +49,9 @@ describe('replication', () => {
     const failing = async () => { throw new TypeError('offline') }
     const r = createReplication({ db, remote: remoteFor({ url: 'https://sync.invalid/db/x', fetch: failing }), emit: ev.emit })
     r.start()
-    await vi.waitFor(() => expect(ev.named('replication').some((e) => e.state === 'offline')).toBe(true))
+    // PouchDB backs off before retrying the push; it reports that pause
+    // only now and then.
+    await vi.waitFor(() => expect(ev.named('replication').some((e) => e.state === 'offline')).toBe(true), { timeout: 10_000 })
     r.stop()
   })
 
@@ -67,6 +69,45 @@ describe('replication', () => {
     await vi.waitFor(() => expect(ev.named('replication').at(-1)?.state).toBe('offline'))
     down = false
     await vi.waitFor(() => expect(ev.named('replication').at(-1)?.state).toBe('idle'), { timeout: 10_000 })
+    r.stop()
+  }, 15_000)
+
+  // PouchDB's combined feed pauses once the push has nothing to send, before
+  // the pull has brought anything.
+  it('reports idle only once the pull has caught up', async () => {
+    const server = memoryDb()
+    await server.bulkDocs(Array.from({ length: 20 }, (_, i) => ({ _id: `d${i}`, t: i })))
+    const db = memoryDb()
+    const seen = []
+    const emit = (name, detail) => {
+      if (name === 'replication') seen.push(detail.state === 'idle' ? db.info().then((info) => `idle:${info.doc_count}`) : detail.state)
+    }
+    let pulled = 0
+    const r = createReplication({ db, remote: server, emit, onPulled: () => { pulled += 1 } })
+    r.start()
+    await vi.waitFor(async () => expect((await Promise.all(seen)).some((s) => s.startsWith('idle'))).toBe(true))
+    expect((await Promise.all(seen)).filter((s) => s.startsWith('idle') && s !== 'idle:20')).toEqual([])
+    expect(pulled).toBe(1)
+    r.stop()
+  })
+
+  it('calls onPulled once the pull has caught up, even while pushes fail', async () => {
+    const server = memoryDb()
+    await server.put({ _id: 'down', t: 1 })
+    server.bulkDocs = () => Promise.reject(Object.assign(new Error('server error'), { status: 500 }))
+    const db = memoryDb()
+    await db.put({ _id: 'up', t: 2 })
+    const ev = events()
+    let pulled = 0
+    const r = createReplication({ db, remote: server, emit: ev.emit, onPulled: () => { pulled += 1 } })
+    r.start()
+    await vi.waitFor(() => expect(pulled).toBe(1))
+    expect((await db.get('down')).t).toBe(1)
+    // PouchDB backs off before retrying the push; it reports that pause
+    // only now and then.
+    await vi.waitFor(() => expect(ev.named('replication').some((e) => e.state === 'offline')).toBe(true), { timeout: 10_000 })
+    expect(ev.named('replication').map((e) => e.state)).not.toContain('idle')
+    expect(pulled).toBe(1)
     r.stop()
   }, 15_000)
 

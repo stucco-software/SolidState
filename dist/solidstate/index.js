@@ -76,8 +76,9 @@ const SolidState = (config) => {
   let remote = null
   let compaction = Promise.resolve()
   let rechecking = Promise.resolve()
-  // Runs once, the first time live replication goes idle (see suspects).
-  let afterIdle = null
+  // Runs once, the first time live replication's pull has caught up (see
+  // suspects).
+  let afterPulled = null
   let disposed = false
   let started = false
 
@@ -115,12 +116,12 @@ const SolidState = (config) => {
     // only fills in what the server lacked (a new server, a migration).
     let caughtUp = true
     if (config.sync) {
-      const onIdle = () => {
-        const run = afterIdle
-        afterIdle = null
+      const onPulled = () => {
+        const run = afterPulled
+        afterPulled = null
         run?.()
       }
-      replication = createReplication({ db, remote, emit, onIdle })
+      replication = createReplication({ db, remote, emit, onPulled })
       caughtUp = await replication.catchUp()
       if (disposed) return { ok: false, disposed: true }
     }
@@ -179,9 +180,10 @@ const SolidState = (config) => {
     }
     started = true
     if (config.sync) {
-      // Set before replication starts, so its first idle isn't missed. Also
+      // Set before replication starts, so its first pull isn't missed. Also
       // after a catch-up that failed: until then this device may be behind.
-      afterIdle = () => {
+      // The pull, not the push: a device whose pushes fail has still caught up.
+      afterPulled = () => {
         if (disposed) return
         projector.caughtUp()
         if (!suspects.length) return
@@ -261,11 +263,14 @@ const SolidState = (config) => {
     info: () => db.info(),
     // Everything written so far has reached the pod (or failed). Queues every
     // doc rather than trusting the live feed, which may not have delivered the
-    // latest write yet.
+    // latest write yet. With a sync server, nodes held until replication has
+    // caught up (or until a suspected outside change has been looked at
+    // again) aren't waited for. Resolves to { held }: how many nodes are held.
     idle: async () => {
-      if (!started || disposed) return
+      if (!started || disposed) return { held: 0 }
       await projector.projectAll()
       await projector.idle()
+      return { held: projector.heldCount() }
     },
     dispose,
     close,

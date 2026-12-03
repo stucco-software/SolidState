@@ -11,13 +11,17 @@ const ctx = { '@base': 'https://e.x/v/', '@vocab': '#' }
 
 // A second handle on the server's database (memory databases are shared by
 // name) that fails every request while `down`, as an unreachable server does.
-const flaky = (server) => {
+// With `once`, only the first request fails; the link is up from then on.
+const flaky = (server, { once = false } = {}) => {
   const handle = new PouchDB(server.name, { adapter: 'memory' })
   const link = { down: true, remote: handle }
   for (const method of ['info', 'get', 'put', 'revsDiff', 'bulkDocs', 'bulkGet', 'allDocs']) {
     const real = handle[method].bind(handle)
-    handle[method] = (...args) =>
-      link.down ? Promise.reject(Object.assign(new Error('offline'), { status: 0 })) : real(...args)
+    handle[method] = (...args) => {
+      if (!link.down) return real(...args)
+      if (once) link.down = false
+      return Promise.reject(Object.assign(new Error('offline'), { status: 0 }))
+    }
   }
   return link
 }
@@ -464,18 +468,19 @@ describe('devices moving to another pod', () => {
     const outside = []
     b.on('outside-change', (e) => outside.push(e))
     expect((await b.ready).ok).toBe(true)
-    await b.idle()
-    return { b, link, outside }
+    const { held } = await b.idle()
+    return { b, link, outside, held }
   }
 
   it('a device behind on the node and its record does not put an older revision into the new pod', async () => {
     const t = moving()
     const { a, outside } = await aMovesAndEdits(t)
-    const { b, link, outside: outsideB } = await bMovesOffline(t)
+    const { b, link, outside: outsideB, held } = await bMovesOffline(t)
+    expect(held).toBe(1)
     expect(t.ruth.files.get(t.url).body).toContain('"Second"')
     link.down = false
     await vi.waitFor(async () => expect((await b.get('n1'))?.title).toBe('Second'), { timeout: 10_000 })
-    await b.idle()
+    await vi.waitFor(async () => expect(await b.idle()).toEqual({ held: 0 }))
     expect(t.ruth.files.get(t.url).body).toContain('"Second"')
     // a's next edit finds the pod as a left it.
     await a.put('n1', { title: 'Third' })
@@ -506,6 +511,74 @@ describe('devices moving to another pod', () => {
     await a.close()
     expect(outside).toEqual([])
     expect(outsideB).toEqual([])
+  }, 15_000)
+
+  // PouchDB's combined sync pauses as soon as the push has nothing to send,
+  // before the pull has brought anything: that must not count as caught up.
+  it('a device whose catch-up failed holds its older revision until live replication has pulled', async () => {
+    const t = moving()
+    const { a, outside } = await aMovesAndEdits(t)
+    // Only b's catch-up fails; the server is up when live replication starts.
+    const link = flaky(t.server, { once: true })
+    const b = t.open('b', { storage: t.ruth.storage, sync: { remote: link.remote } })
+    const outsideB = []
+    b.on('outside-change', (e) => outsideB.push(e))
+    const states = []
+    b.on('replication', (e) => states.push(e.state))
+    expect((await b.ready).ok).toBe(true)
+    await vi.waitFor(async () => expect((await b.get('n1'))?.title).toBe('Second'), { timeout: 10_000 })
+    await vi.waitFor(() => expect(states).toContain('idle'))
+    await b.idle()
+    expect(t.ruth.files.get(t.url).body).toContain('"Second"')
+    // a's next edit finds the pod as a left it.
+    await a.put('n1', { title: 'Third' })
+    await a.idle()
+    expect(t.ruth.files.get(t.url).body).toContain('"Third"')
+    await b.close()
+    await a.close()
+    expect(outside).toEqual([])
+    expect(outsideB).toEqual([])
+  }, 15_000)
+
+  // A device that can't push (a server refusing its writes) but has pulled
+  // everything is caught up: what it held must not wait for its pushes.
+  it('a device whose pushes keep failing writes what it held once the pull has caught up', async () => {
+    const t = moving()
+    const a = t.open('a')
+    const b = t.open('b')
+    await Promise.all([a.ready, b.ready])
+    await a.post({ '@id': 'n1', title: 'First' })
+    await a.idle()
+    const bDb = new PouchDB(b.config.graph, { adapter: 'memory' })
+    const first = (await new PouchDB(a.config.graph, { adapter: 'memory' }).get('n1'))._rev
+    await vi.waitFor(async () => expect((await readProjection(bDb, 'n1'))?.rev).toBe(first))
+    await b.close()
+    await a.close()
+    const moved = t.open('a', { storage: t.ruth.storage })
+    expect((await moved.ready).ok).toBe(true)
+    await vi.waitFor(() => expect(t.ruth.files.get(t.url)?.body).toContain('"First"'))
+    const to = `${t.ruth.storage}${moved.config.container}`
+    await vi.waitFor(async () => expect((await readProjection(t.server, 'n1'))?.target).toBe(to))
+    // b edited n1 while away. Its record is for nk's pod, so the edit waits
+    // until b has a's record for Ruth's. (A new handle: closing b closed the
+    // other.)
+    const away = new PouchDB(b.config.graph, { adapter: 'memory' })
+    await away.put({ ...(await away.get('n1')), title: 'Edited on b' })
+    const link = flaky(t.server, { once: true })
+    link.remote.bulkDocs = () => Promise.reject(Object.assign(new Error('server error'), { status: 500 }))
+    const b2 = t.open('b', { storage: t.ruth.storage, sync: { remote: link.remote } })
+    const states = []
+    b2.on('replication', (e) => states.push(e.state))
+    const outside = []
+    b2.on('outside-change', (e) => outside.push(e))
+    expect((await b2.ready).ok).toBe(true)
+    await vi.waitFor(() => expect(t.ruth.files.get(t.url).body).toContain('"Edited on b"'), { timeout: 10_000 })
+    expect(t.ruth.requests('PUT', 'n1').at(-1).headers['if-match']).toBeDefined()
+    expect(states).not.toContain('idle')
+    expect((await t.server.get('n1')).title).toBe('First')
+    await b2.close()
+    await moved.close()
+    expect(outside).toEqual([])
   }, 15_000)
 })
 
